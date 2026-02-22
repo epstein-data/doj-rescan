@@ -1,0 +1,63 @@
+name: DOJ Rescan
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_chunk:
+        description: 'First chunk index (0-based)'
+        required: true
+        default: '0'
+      end_chunk:
+        description: 'Last chunk index (exclusive)'
+        required: true
+        default: '20'
+      total_chunks:
+        description: 'Total chunks the manifest is split into'
+        required: true
+        default: '80'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        run: |
+          python3 -c "
+          import json
+          chunks = list(range(${{ inputs.start_chunk }}, ${{ inputs.end_chunk }}))
+          print(f'matrix={json.dumps({\"chunk\": chunks})}')
+          " >> "$GITHUB_OUTPUT"
+
+  rescan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install requests playwright
+          playwright install chromium --with-deps
+
+      - name: Run rescan chunk ${{ matrix.chunk }}
+        run: python3 rescan.py ${{ matrix.chunk }} ${{ inputs.total_chunks }} manifest.csv
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.chunk }}
+          path: results_*.csv
+          retention-days: 30
