@@ -42,24 +42,25 @@ def get_cookies():
             current_url = page.url
             print(f"  Current URL: {current_url}", flush=True)
 
-            # Check if we hit the age gate
-            if "age-verify" in current_url or "age" in page.content().lower():
-                print("  Age gate detected, clicking through...", flush=True)
-                buttons = page.query_selector_all("button, a.btn, input[type=submit]")
-                for btn in buttons:
-                    text = btn.inner_text().lower() if btn.inner_text() else ""
-                    if any(w in text for w in ["enter", "agree", "yes", "over 18", "continue", "accept"]):
-                        print(f"  Clicking button: '{btn.inner_text()}'", flush=True)
-                        btn.click()
-                        page.wait_for_load_state("networkidle", timeout=30000)
-                        break
-                else:
-                    # Try clicking any visible button
-                    try:
-                        page.click("button:visible", timeout=10000)
-                        page.wait_for_load_state("networkidle", timeout=30000)
-                    except Exception as e:
-                        print(f"  Could not click age gate button: {e}", flush=True)
+            # The DOJ age gate shows "Are you 18 years of age or older?" with Yes/No buttons.
+            # It may appear at /age-verify (redirect) or inline at the PDF URL.
+            # Use get_by_role for reliable button matching.
+            try:
+                yes_btn = page.get_by_role("button", name="Yes")
+                yes_btn.wait_for(state="visible", timeout=10000)
+                print("  Found 'Yes' button, clicking...", flush=True)
+                yes_btn.click()
+                page.wait_for_load_state("networkidle", timeout=30000)
+                print(f"  After click URL: {page.url}", flush=True)
+            except Exception as e:
+                print(f"  No 'Yes' button found or click failed: {e}", flush=True)
+                # Try broader approach - look for any age-related button
+                try:
+                    page.locator("button:has-text('Yes'), a:has-text('Yes')").first.click(timeout=5000)
+                    page.wait_for_load_state("networkidle", timeout=30000)
+                    print(f"  Fallback click worked. URL: {page.url}", flush=True)
+                except Exception as e2:
+                    print(f"  Fallback also failed: {e2}", flush=True)
 
             page.wait_for_timeout(2000)
 
@@ -69,13 +70,21 @@ def get_cookies():
                 json.dump(cookies, f, indent=2)
             print(f"  Saved {len(cookies)} cookies", flush=True)
 
+            # Print cookie names for debugging
+            if cookies:
+                names = [c["name"] for c in cookies]
+                print(f"  Cookie names: {names}", flush=True)
+
             # Verify we get a real PDF
             response = page.goto(target_url, wait_until="commit", timeout=30000)
             if response:
                 ct = response.headers.get("content-type", "")
-                print(f"  Verification: status={response.status}, content-type={ct}", flush=True)
-                if "pdf" not in ct.lower():
-                    print(f"  WARNING: Expected PDF but got {ct}", flush=True)
+                st = response.status
+                print(f"  Verification: status={st}, content-type={ct}", flush=True)
+                if "pdf" in ct.lower():
+                    print("  SUCCESS: Got real PDF response", flush=True)
+                else:
+                    print(f"  FAIL: Expected PDF but got {ct}", flush=True)
 
             browser.close()
 
@@ -83,6 +92,11 @@ def get_cookies():
         with open(COOKIE_FILE) as f:
             raw = json.load(f)
         cookie_dict = {c["name"]: c["value"] for c in raw}
+
+        if not cookie_dict:
+            print("  ERROR: No cookies obtained", flush=True)
+            return None
+
         print(f"  Got {len(cookie_dict)} cookies", flush=True)
         return cookie_dict
 
