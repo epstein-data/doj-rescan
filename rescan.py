@@ -35,16 +35,28 @@ def get_cookies():
             context = browser.new_context(user_agent=UA)
             page = context.new_page()
 
+            # Try two approaches:
+            # 1. Navigate directly to age-verify URL (skips Akamai redirect issues)
+            # 2. If that fails, try the PDF URL approach
+            age_verify_url = "https://www.justice.gov/age-verify?destination=/epstein/files/DataSet%201/EFTA00000001.pdf"
             target_url = "https://www.justice.gov/epstein/files/DataSet%201/EFTA00000001.pdf"
-            print(f"  Navigating to {target_url}", flush=True)
-            page.goto(target_url, wait_until="networkidle", timeout=60000)
+
+            print(f"  Navigating to age-verify URL...", flush=True)
+            page.goto(age_verify_url, wait_until="networkidle", timeout=60000)
 
             current_url = page.url
             print(f"  Current URL: {current_url}", flush=True)
 
-            # The DOJ age gate shows "Are you 18 years of age or older?" with Yes/No buttons.
-            # It may appear at /age-verify (redirect) or inline at the PDF URL.
-            # Use get_by_role for reliable button matching.
+            # Debug: dump page content
+            content = page.content()
+            print(f"  Page length: {len(content)} chars", flush=True)
+            print(f"  Page title: {page.title()}", flush=True)
+            # Print first 500 chars of visible text
+            text_content = page.inner_text("body")[:500] if page.query_selector("body") else "NO BODY"
+            print(f"  Page text (first 500): {text_content}", flush=True)
+
+            # Try to find and click "Yes" button
+            clicked = False
             try:
                 yes_btn = page.get_by_role("button", name="Yes")
                 yes_btn.wait_for(state="visible", timeout=10000)
@@ -52,15 +64,33 @@ def get_cookies():
                 yes_btn.click()
                 page.wait_for_load_state("networkidle", timeout=30000)
                 print(f"  After click URL: {page.url}", flush=True)
+                clicked = True
             except Exception as e:
-                print(f"  No 'Yes' button found or click failed: {e}", flush=True)
-                # Try broader approach - look for any age-related button
+                print(f"  No 'Yes' button via get_by_role: {e}", flush=True)
+
+            if not clicked:
+                # Try the PDF URL directly (may trigger different redirect)
+                print(f"  Trying PDF URL directly...", flush=True)
+                page.goto(target_url, wait_until="networkidle", timeout=60000)
+                print(f"  URL after PDF navigate: {page.url}", flush=True)
                 try:
-                    page.locator("button:has-text('Yes'), a:has-text('Yes')").first.click(timeout=5000)
+                    yes_btn = page.get_by_role("button", name="Yes")
+                    yes_btn.wait_for(state="visible", timeout=10000)
+                    yes_btn.click()
                     page.wait_for_load_state("networkidle", timeout=30000)
-                    print(f"  Fallback click worked. URL: {page.url}", flush=True)
+                    print(f"  After click URL: {page.url}", flush=True)
+                    clicked = True
                 except Exception as e2:
-                    print(f"  Fallback also failed: {e2}", flush=True)
+                    print(f"  Still no 'Yes' button: {e2}", flush=True)
+                    # Last resort: dump all buttons on page
+                    buttons = page.query_selector_all("button")
+                    print(f"  Found {len(buttons)} buttons:", flush=True)
+                    for i, btn in enumerate(buttons[:10]):
+                        try:
+                            txt = btn.inner_text()
+                            print(f"    Button {i}: '{txt}'", flush=True)
+                        except:
+                            print(f"    Button {i}: (cannot read text)", flush=True)
 
             page.wait_for_timeout(2000)
 
