@@ -4,7 +4,7 @@
 Usage: python rescan.py <chunk_index> <total_chunks> <manifest_csv>
 Outputs: results_<chunk>.csv
 """
-import csv, json, os, subprocess, sys, time, requests
+import csv, json, os, sys, time, traceback, requests
 
 CANARIES_GOOD = [
     ("EFTA00000001", 1),  # DS1, known good
@@ -16,26 +16,80 @@ CANARIES_BAD_EFTA = "EFTA99999999"  # Must return 404
 COOKIE_FILE = "doj_cookies.json"
 RESULTS_FILE = None
 DOJ_BASE = "https://www.justice.gov/epstein/files/DataSet%20{ds}/{efta}.pdf"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 
 def get_cookies():
-    """Run Playwright to pass age gate and get session cookies."""
-    print("Getting DOJ cookies via Playwright...")
-    result = subprocess.run(
-        ["python3", "get_cookies.py"],
-        capture_output=True, text=True, timeout=120
-    )
-    if result.returncode != 0:
-        print(f"Cookie script failed: {result.stderr}")
+    """Use Playwright to pass DOJ age gate and get session cookies."""
+    print("Getting DOJ cookies via Playwright...", flush=True)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        print(f"ERROR: Cannot import playwright: {e}", flush=True)
         return None
 
-    with open(COOKIE_FILE) as f:
-        cookies = json.load(f)
+    try:
+        with sync_playwright() as p:
+            print("  Launching browser...", flush=True)
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent=UA)
+            page = context.new_page()
 
-    cookie_dict = {}
-    for c in cookies:
-        cookie_dict[c["name"]] = c["value"]
-    return cookie_dict
+            target_url = "https://www.justice.gov/epstein/files/DataSet%201/EFTA00000001.pdf"
+            print(f"  Navigating to {target_url}", flush=True)
+            page.goto(target_url, wait_until="networkidle", timeout=60000)
+
+            current_url = page.url
+            print(f"  Current URL: {current_url}", flush=True)
+
+            # Check if we hit the age gate
+            if "age-verify" in current_url or "age" in page.content().lower():
+                print("  Age gate detected, clicking through...", flush=True)
+                buttons = page.query_selector_all("button, a.btn, input[type=submit]")
+                for btn in buttons:
+                    text = btn.inner_text().lower() if btn.inner_text() else ""
+                    if any(w in text for w in ["enter", "agree", "yes", "over 18", "continue", "accept"]):
+                        print(f"  Clicking button: '{btn.inner_text()}'", flush=True)
+                        btn.click()
+                        page.wait_for_load_state("networkidle", timeout=30000)
+                        break
+                else:
+                    # Try clicking any visible button
+                    try:
+                        page.click("button:visible", timeout=10000)
+                        page.wait_for_load_state("networkidle", timeout=30000)
+                    except Exception as e:
+                        print(f"  Could not click age gate button: {e}", flush=True)
+
+            page.wait_for_timeout(2000)
+
+            # Save cookies
+            cookies = context.cookies()
+            with open(COOKIE_FILE, "w") as f:
+                json.dump(cookies, f, indent=2)
+            print(f"  Saved {len(cookies)} cookies", flush=True)
+
+            # Verify we get a real PDF
+            response = page.goto(target_url, wait_until="commit", timeout=30000)
+            if response:
+                ct = response.headers.get("content-type", "")
+                print(f"  Verification: status={response.status}, content-type={ct}", flush=True)
+                if "pdf" not in ct.lower():
+                    print(f"  WARNING: Expected PDF but got {ct}", flush=True)
+
+            browser.close()
+
+        # Convert to simple dict
+        with open(COOKIE_FILE) as f:
+            raw = json.load(f)
+        cookie_dict = {c["name"]: c["value"] for c in raw}
+        print(f"  Got {len(cookie_dict)} cookies", flush=True)
+        return cookie_dict
+
+    except Exception as e:
+        print(f"ERROR in get_cookies: {e}", flush=True)
+        traceback.print_exc()
+        return None
 
 
 def head_check(efta, ds, cookies, session):
@@ -47,11 +101,9 @@ def head_check(efta, ds, cookies, session):
         cl = r.headers.get("content-length", "")
         lm = r.headers.get("last-modified", "")
 
-        # Real PDF = 200 + application/pdf + content-length > 0
         if r.status_code == 200 and "pdf" in ct.lower():
             return 200, cl, ct, lm
         elif r.status_code == 200 and "text/html" in ct.lower():
-            # Age gate or error page - NOT a real 200
             return "age_gate", cl, ct, lm
         elif r.status_code == 404:
             return 404, cl, ct, lm
@@ -70,20 +122,19 @@ def validate_canaries(cookies, session):
         status, cl, ct, _ = head_check(efta, ds, cookies, session)
         if status == 200:
             good_count += 1
-            print(f"  Canary {efta}: 200 OK ({cl} bytes, {ct})")
+            print(f"  Canary {efta}: 200 OK ({cl} bytes, {ct})", flush=True)
         else:
-            print(f"  Canary {efta}: {status} FAIL")
+            print(f"  Canary {efta}: {status} FAIL", flush=True)
 
-    # Check that a fake EFTA returns 404
     bad_status, _, _, _ = head_check(CANARIES_BAD_EFTA, 9, cookies, session)
     bad_ok = bad_status == 404
-    print(f"  Canary {CANARIES_BAD_EFTA} (fake): {bad_status} {'OK' if bad_ok else 'FAIL'}")
+    print(f"  Canary {CANARIES_BAD_EFTA} (fake): {bad_status} {'OK' if bad_ok else 'FAIL'}", flush=True)
 
     if good_count < 2 or not bad_ok:
-        print(f"Canary check FAILED: {good_count}/3 good, bad={'OK' if bad_ok else 'FAIL'}")
+        print(f"Canary check FAILED: {good_count}/3 good, bad={'OK' if bad_ok else 'FAIL'}", flush=True)
         return False
 
-    print(f"Canary check PASSED: {good_count}/3 good, bad=OK")
+    print(f"Canary check PASSED: {good_count}/3 good, bad=OK", flush=True)
     return True
 
 
@@ -97,7 +148,7 @@ def load_chunk(manifest_path, chunk_index, total_chunks):
     start = chunk_index * chunk_size
     end = min(start + chunk_size, len(all_rows))
     chunk = all_rows[start:end]
-    print(f"Chunk {chunk_index}/{total_chunks}: rows {start}-{end} ({len(chunk)} docs)")
+    print(f"Chunk {chunk_index}/{total_chunks}: rows {start}-{end} ({len(chunk)} docs)", flush=True)
     return chunk
 
 
@@ -109,36 +160,38 @@ def main():
     global RESULTS_FILE
     RESULTS_FILE = f"results_{chunk_index:03d}.csv"
 
-    # Load manifest chunk
     chunk = load_chunk(manifest_path, chunk_index, total_chunks)
     if not chunk:
         print("Empty chunk, exiting")
         return
 
-    # Get cookies
-    cookies = get_cookies()
+    # Get cookies (try up to 3 times)
+    cookies = None
+    for attempt in range(3):
+        cookies = get_cookies()
+        if cookies:
+            break
+        print(f"Cookie attempt {attempt+1}/3 failed, waiting 5s...", flush=True)
+        time.sleep(5)
+
     if not cookies:
-        print("FATAL: Could not get cookies")
+        print("FATAL: Could not get cookies after 3 attempts", flush=True)
         sys.exit(1)
 
-    # Create session with cookies
     session = requests.Session()
     session.cookies.update(cookies)
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    })
+    session.headers.update({"User-Agent": UA})
 
     # Validate canaries
     if not validate_canaries(cookies, session):
-        # Try getting cookies one more time
-        print("Retrying cookie acquisition...")
+        print("Retrying cookie acquisition...", flush=True)
         cookies = get_cookies()
         if not cookies:
-            print("FATAL: Could not get cookies on retry")
+            print("FATAL: Could not get cookies on retry", flush=True)
             sys.exit(1)
         session.cookies.update(cookies)
         if not validate_canaries(cookies, session):
-            print("FATAL: Canary check failed twice")
+            print("FATAL: Canary check failed twice", flush=True)
             sys.exit(1)
 
     # Scan
@@ -158,16 +211,15 @@ def main():
 
             if status == "age_gate" or status == 403:
                 blocked_count += 1
-                # If we get 5 consecutive blocks, cookies are dead
                 if blocked_count >= 5:
-                    print(f"  [{i}/{len(chunk)}] Blocked {blocked_count}x, refreshing cookies...")
+                    print(f"  [{i}/{len(chunk)}] Blocked {blocked_count}x, refreshing cookies...", flush=True)
                     cookies = get_cookies()
                     if cookies:
                         session.cookies.update(cookies)
                         if validate_canaries(cookies, session):
                             blocked_count = 0
                             continue
-                    print(f"  Cannot recover session, stopping at {i}/{len(chunk)}")
+                    print(f"  Cannot recover session, stopping at {i}/{len(chunk)}", flush=True)
                     break
             else:
                 blocked_count = 0
@@ -175,17 +227,16 @@ def main():
             if (i + 1) % 100 == 0:
                 n200 = sum(1 for r in results if r == 200)
                 n404 = sum(1 for r in results if r == 404)
-                print(f"  [{i+1}/{len(chunk)}] 200={n200} 404={n404}")
+                print(f"  [{i+1}/{len(chunk)}] 200={n200} 404={n404}", flush=True)
 
             results.append(status)
             f.flush()
 
-    # Summary
     from collections import Counter
     c = Counter(results)
-    print(f"\nDone. {len(results)} scanned.")
+    print(f"\nDone. {len(results)} scanned.", flush=True)
     for k, v in c.most_common():
-        print(f"  {k}: {v}")
+        print(f"  {k}: {v}", flush=True)
 
 
 if __name__ == "__main__":
