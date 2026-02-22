@@ -105,16 +105,10 @@ def get_cookies():
                 names = [c["name"] for c in cookies]
                 print(f"  Cookie names: {names}", flush=True)
 
-            # Verify we get a real PDF
-            response = page.goto(target_url, wait_until="commit", timeout=30000)
-            if response:
-                ct = response.headers.get("content-type", "")
-                st = response.status
-                print(f"  Verification: status={st}, content-type={ct}", flush=True)
-                if "pdf" in ct.lower():
-                    print("  SUCCESS: Got real PDF response", flush=True)
-                else:
-                    print(f"  FAIL: Expected PDF but got {ct}", flush=True)
+            # Check if we have the key cookie
+            has_age_cookie = any(c.get("name") == "justiceGovAgeVerified" for c in cookies)
+            has_queue_cookie = any("QueueIT" in c.get("name", "") for c in cookies)
+            print(f"  Age cookie: {has_age_cookie}, Queue cookie: {has_queue_cookie}", flush=True)
 
             browser.close()
 
@@ -127,7 +121,12 @@ def get_cookies():
             print("  ERROR: No cookies obtained", flush=True)
             return None
 
-        print(f"  Got {len(cookie_dict)} cookies", flush=True)
+        # Must have the age verification cookie
+        if "justiceGovAgeVerified" not in cookie_dict:
+            print("  ERROR: Missing justiceGovAgeVerified cookie", flush=True)
+            return None
+
+        print(f"  SUCCESS: Got {len(cookie_dict)} cookies (including justiceGovAgeVerified)", flush=True)
         return cookie_dict
 
     except Exception as e:
