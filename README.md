@@ -1,26 +1,34 @@
 # DOJ Epstein Files Rescan
 
-Scans previously-flagged documents on justice.gov to verify which are truly 404 vs restored.
+Full-corpus audit of all 1,393,164 EFTA documents hosted on justice.gov. Each document is downloaded via GET request, streamed through MD5 hash, and metadata recorded — enabling detection of removals, restorations, re-redactions, and content changes.
 
-## Setup
+## What it does
 
-1. Create a private repo, push this folder as the root
-2. `manifest.csv` contains 90,100 EFTAs to check (78K flagged minus 6K already confirmed restored)
+Each GitHub Actions job:
+1. Launches Playwright **Firefox** to pass the DOJ age verification gate
+2. Validates canary URLs (known-good must return PDF, known-fake must return 404)
+3. GETs each document in its chunk, streaming the response through `hashlib.md5`
+4. Records: status code, content-length (header), actual bytes downloaded, MD5 hash, content-type, last-modified
+5. Auto-recovers if cookies expire mid-run (re-authenticates via Playwright)
+6. Uploads results CSV as a GitHub Actions artifact
+
+Each job gets a unique Azure IP address, staying well under Akamai's per-IP rate limit.
 
 ## Running
 
-Go to Actions tab > "DOJ Rescan" > Run workflow:
+Go to **Actions** tab > **DOJ Rescan** > **Run workflow**.
 
-- **start_chunk**: First chunk (0-based). Start with `0`.
-- **end_chunk**: Last chunk (exclusive). Use `20` for the first batch.
-- **total_chunks**: Keep at `80`.
+The manifest has 1,393,164 EFTAs split into 558 chunks (~2,497 per chunk). Run in batches of 20 (the max-parallel limit):
 
-Each run processes `end - start` chunks in parallel (max 20 concurrent).
-Run 4 batches to cover all 80 chunks:
-- Batch 1: start=0, end=20
-- Batch 2: start=20, end=40
-- Batch 3: start=40, end=60
-- Batch 4: start=60, end=80
+| Batch | start_chunk | end_chunk | total_chunks |
+|-------|-------------|-----------|--------------|
+| 1     | 0           | 20        | 558          |
+| 2     | 20          | 40        | 558          |
+| 3     | 40          | 60        | 558          |
+| ...   | ...         | ...       | 558          |
+| 28    | 540         | 558       | 558          |
+
+Each batch takes ~20-30 minutes. Full corpus scan: ~28 batches over a few hours.
 
 ## Collecting results
 
@@ -30,13 +38,34 @@ Download all artifacts, unzip into a folder, then:
 python3 merge_results.py artifacts/ final_results.csv
 ```
 
-## How it works
+This produces a single deduplicated CSV with status breakdown and size statistics.
 
-Each job:
-1. Installs Playwright + Chromium
-2. Runs `get_cookies.py` to pass the DOJ age gate
-3. Validates canaries (known-good must return PDF, known-fake must return 404)
-4. HEADs each document, checking `content-type: application/pdf` (not just status code)
-5. Uploads results as artifact
+## Comparing against local corpus
 
-Each job gets a unique Azure IP. If one gets blocked, only that chunk fails.
+After merging, compare MD5 hashes and sizes against the local database to find:
+- **Newly removed** (was 200, now 404)
+- **Restored** (was 404, now 200)
+- **Content changed** (same URL, different MD5/size — re-redacted or modified)
+- **Size mismatches** (header content-length vs actual bytes — truncated or corrupted)
+
+## Previous results
+
+- **Feb 2026 scan**: 67,784 confirmed 404s, 23,989 size mismatches, ~64,259 estimated genuinely removed
+- **Post-scan**: DOJ restored all ~64,259 previously removed documents
+- This rescan verifies current state and establishes a new MD5 baseline
+
+## Rate limits
+
+- Akamai enforces ~3,000 requests per IP. Each chunk is ~2,497 docs — safely under the limit.
+- If a job gets blocked (age_gate or 403 responses), it automatically refreshes cookies via Playwright.
+- After 5 consecutive blocks without recovery, the job stops gracefully and uploads partial results.
+
+## Files
+
+| File | Description |
+|------|-------------|
+| `rescan.py` | Main scan script (chunk-based, GET+stream+MD5) |
+| `get_cookies.py` | Standalone cookie acquisition via Playwright Firefox |
+| `merge_results.py` | Merge chunk CSVs into single results file |
+| `manifest.csv` | 1,393,164 EFTAs with dataset numbers |
+| `.github/workflows/rescan.yml` | GitHub Actions workflow |

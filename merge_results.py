@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge all result chunks into a single CSV.
+"""Merge all result chunks into a single CSV with summary stats.
 
 Usage:
   1. Download all artifacts from GitHub Actions into a folder
@@ -21,7 +21,7 @@ for fp in files:
         for row in reader:
             all_rows.append(row)
 
-# Dedupe by efta (keep first result)
+# Dedupe by efta (keep first)
 seen = set()
 deduped = []
 for row in all_rows:
@@ -29,13 +29,39 @@ for row in all_rows:
         seen.add(row["efta"])
         deduped.append(row)
 
+fieldnames = ["efta", "dataset", "status", "content_length", "actual_bytes",
+              "md5", "content_type", "last_modified"]
+
 with open(output, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=["efta", "dataset", "status", "content_length", "content_type", "last_modified"])
+    w = csv.DictWriter(f, fieldnames=fieldnames)
     w.writeheader()
     w.writerows(deduped)
 
-print(f"Merged {len(deduped):,} unique results to {output}")
+print(f"\nMerged {len(deduped):,} unique results to {output}")
 
+# Status breakdown
 c = Counter(r["status"] for r in deduped)
+print("\nStatus breakdown:")
 for k, v in c.most_common():
     print(f"  {k}: {v:,}")
+
+# Size stats for 200s
+ok_rows = [r for r in deduped if r["status"] == "200"]
+if ok_rows:
+    total_bytes = sum(int(r.get("actual_bytes", 0) or 0) for r in ok_rows)
+    with_md5 = sum(1 for r in ok_rows if r.get("md5"))
+    print(f"\n200 OK docs: {len(ok_rows):,}")
+    print(f"  Total bytes downloaded: {total_bytes:,} ({total_bytes/1e9:.2f} GB)")
+    print(f"  With MD5 hash: {with_md5:,}")
+
+# Flag age_gate failures
+age_gate = [r for r in deduped if r["status"] == "age_gate"]
+if age_gate:
+    print(f"\nWARNING: {len(age_gate):,} age_gate failures (cookie expired mid-run)")
+
+errors = [r for r in deduped if str(r["status"]).startswith("error")]
+if errors:
+    print(f"\nErrors: {len(errors):,}")
+    ec = Counter(r["status"] for r in errors)
+    for k, v in ec.most_common(10):
+        print(f"  {k}: {v}")

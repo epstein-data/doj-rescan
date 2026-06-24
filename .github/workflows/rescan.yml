@@ -14,7 +14,7 @@ on:
       total_chunks:
         description: 'Total chunks the manifest is split into'
         required: true
-        default: '80'
+        default: '558'
 
 jobs:
   prepare:
@@ -33,7 +33,7 @@ jobs:
   rescan:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -49,7 +49,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install requests playwright
-          playwright install chromium --with-deps
+          playwright install firefox --with-deps
 
       - name: Run rescan chunk ${{ matrix.chunk }}
         run: python3 rescan.py ${{ matrix.chunk }} ${{ inputs.total_chunks }} manifest.csv
@@ -60,4 +60,4 @@ jobs:
         with:
           name: results-${{ matrix.chunk }}
           path: results_*.csv
-          retention-days: 30
+          retention-days: 90
