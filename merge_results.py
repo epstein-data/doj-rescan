@@ -30,7 +30,7 @@ for row in all_rows:
         deduped.append(row)
 
 fieldnames = ["efta", "dataset", "status", "content_length", "actual_bytes",
-              "md5", "content_type", "last_modified"]
+              "sha256", "content_type", "last_modified"]
 
 with open(output, "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=fieldnames)
@@ -49,10 +49,10 @@ for k, v in c.most_common():
 ok_rows = [r for r in deduped if r["status"] == "200"]
 if ok_rows:
     total_bytes = sum(int(r.get("actual_bytes", 0) or 0) for r in ok_rows)
-    with_md5 = sum(1 for r in ok_rows if r.get("md5"))
+    with_sha256 = sum(1 for r in ok_rows if r.get("sha256"))
     print(f"\n200 OK docs: {len(ok_rows):,}")
     print(f"  Total bytes downloaded: {total_bytes:,} ({total_bytes/1e9:.2f} GB)")
-    print(f"  With MD5 hash: {with_md5:,}")
+    print(f"  With SHA-256 hash: {with_sha256:,}")
 
 # Flag age_gate failures
 age_gate = [r for r in deduped if r["status"] == "age_gate"]

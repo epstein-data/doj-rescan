@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""DOJ Epstein Files rescan — GET + stream + MD5.
+"""DOJ Epstein Files rescan — GET + stream + SHA-256.
 
 Each chunk: Playwright Firefox for age-gate cookies, then GET each PDF,
-stream the body through hashlib.md5, record status/size/hash/headers.
+stream the body through hashlib.sha256, record status/size/hash/headers.
 
 Usage: python rescan.py <chunk_index> <total_chunks> <manifest_csv>
 Outputs: results_<chunk>.csv
@@ -92,7 +92,7 @@ def get_cookies():
 
 
 def fetch_pdf(efta, ds, cookies, session):
-    """GET a PDF, stream body through MD5, return metadata dict."""
+    """GET a PDF, stream body through SHA-256, return metadata dict."""
     url = DOJ_BASE.format(ds=ds, efta=efta)
     try:
         r = session.get(url, timeout=60, allow_redirects=True, stream=True)
@@ -103,20 +103,20 @@ def fetch_pdf(efta, ds, cookies, session):
         if r.status_code == 404:
             r.close()
             return {"status": 404, "content_length": cl_header, "content_type": ct,
-                    "last_modified": lm, "md5": "", "actual_bytes": 0}
+                    "last_modified": lm, "sha256": "", "actual_bytes": 0}
 
         if r.status_code == 200 and "text/html" in ct.lower():
             r.close()
             return {"status": "age_gate", "content_length": cl_header, "content_type": ct,
-                    "last_modified": lm, "md5": "", "actual_bytes": 0}
+                    "last_modified": lm, "sha256": "", "actual_bytes": 0}
 
         if r.status_code != 200:
             r.close()
             return {"status": r.status_code, "content_length": cl_header, "content_type": ct,
-                    "last_modified": lm, "md5": "", "actual_bytes": 0}
+                    "last_modified": lm, "sha256": "", "actual_bytes": 0}
 
         # Stream and hash
-        h = hashlib.md5()
+        h = hashlib.sha256()
         actual_bytes = 0
         for chunk in r.iter_content(chunk_size=65536):
             actual_bytes += len(chunk)
@@ -124,18 +124,18 @@ def fetch_pdf(efta, ds, cookies, session):
             if actual_bytes > MAX_DOWNLOAD_BYTES:
                 r.close()
                 return {"status": "too_large", "content_length": cl_header, "content_type": ct,
-                        "last_modified": lm, "md5": "", "actual_bytes": actual_bytes}
+                        "last_modified": lm, "sha256": "", "actual_bytes": actual_bytes}
         r.close()
 
         return {"status": 200, "content_length": cl_header, "content_type": ct,
-                "last_modified": lm, "md5": h.hexdigest(), "actual_bytes": actual_bytes}
+                "last_modified": lm, "sha256": h.hexdigest(), "actual_bytes": actual_bytes}
 
     except requests.exceptions.Timeout:
         return {"status": "error:timeout", "content_length": "", "content_type": "",
-                "last_modified": "", "md5": "", "actual_bytes": 0}
+                "last_modified": "", "sha256": "", "actual_bytes": 0}
     except Exception as e:
         return {"status": f"error:{type(e).__name__}", "content_length": "", "content_type": "",
-                "last_modified": "", "md5": "", "actual_bytes": 0}
+                "last_modified": "", "sha256": "", "actual_bytes": 0}
 
 
 def validate_canaries(cookies, session):
@@ -218,7 +218,7 @@ def main():
 
     # Scan with GET + stream + hash
     fieldnames = ["efta", "dataset", "status", "content_length", "actual_bytes",
-                  "md5", "content_type", "last_modified"]
+                  "sha256", "content_type", "last_modified"]
     blocked_streak = 0
     status_counts = {}
 
@@ -237,7 +237,7 @@ def main():
                 "status": result["status"],
                 "content_length": result["content_length"],
                 "actual_bytes": result["actual_bytes"],
-                "md5": result["md5"],
+                "sha256": result["sha256"],
                 "content_type": result["content_type"],
                 "last_modified": result["last_modified"],
             })

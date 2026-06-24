@@ -1,14 +1,14 @@
 # DOJ Epstein Files Rescan
 
-Full-corpus audit of all 1,393,164 EFTA documents hosted on justice.gov. Each document is downloaded via GET request, streamed through MD5 hash, and metadata recorded — enabling detection of removals, restorations, re-redactions, and content changes.
+Full-corpus audit of all 1,393,164 EFTA documents hosted on justice.gov. Each document is downloaded via GET request, streamed through SHA-256 hash, and metadata recorded — enabling detection of removals, restorations, re-redactions, and content changes.
 
 ## What it does
 
 Each GitHub Actions job:
 1. Launches Playwright **Firefox** to pass the DOJ age verification gate
 2. Validates canary URLs (known-good must return PDF, known-fake must return 404)
-3. GETs each document in its chunk, streaming the response through `hashlib.md5`
-4. Records: status code, content-length (header), actual bytes downloaded, MD5 hash, content-type, last-modified
+3. GETs each document in its chunk, streaming the response through `hashlib.sha256`
+4. Records: status code, content-length (header), actual bytes downloaded, SHA-256 hash, content-type, last-modified
 5. Auto-recovers if cookies expire mid-run (re-authenticates via Playwright)
 6. Uploads results CSV as a GitHub Actions artifact
 
@@ -42,17 +42,17 @@ This produces a single deduplicated CSV with status breakdown and size statistic
 
 ## Comparing against local corpus
 
-After merging, compare MD5 hashes and sizes against the local database to find:
+After merging, compare SHA-256 hashes and sizes against the local database to find:
 - **Newly removed** (was 200, now 404)
 - **Restored** (was 404, now 200)
-- **Content changed** (same URL, different MD5/size — re-redacted or modified)
+- **Content changed** (same URL, different SHA-256/size — re-redacted or modified)
 - **Size mismatches** (header content-length vs actual bytes — truncated or corrupted)
 
 ## Previous results
 
 - **Feb 2026 scan**: 67,784 confirmed 404s, 23,989 size mismatches, ~64,259 estimated genuinely removed
 - **Post-scan**: DOJ restored all ~64,259 previously removed documents
-- This rescan verifies current state and establishes a new MD5 baseline
+- This rescan verifies current state and establishes a new SHA-256 baseline
 
 ## Rate limits
 
@@ -64,7 +64,7 @@ After merging, compare MD5 hashes and sizes against the local database to find:
 
 | File | Description |
 |------|-------------|
-| `rescan.py` | Main scan script (chunk-based, GET+stream+MD5) |
+| `rescan.py` | Main scan script (chunk-based, GET+stream+SHA-256) |
 | `get_cookies.py` | Standalone cookie acquisition via Playwright Firefox |
 | `merge_results.py` | Merge chunk CSVs into single results file |
 | `manifest.csv` | 1,393,164 EFTAs with dataset numbers |
