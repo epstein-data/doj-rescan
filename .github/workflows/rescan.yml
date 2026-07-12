@@ -48,8 +48,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install requests playwright
-          playwright install firefox --with-deps
+          for i in 1 2 3; do pip install requests && break || sleep 10; done
+          python3 -c "import requests"
+          # Playwright is fallback-only (static age-gate cookie is primary);
+          # a flaky browser download must not kill the chunk
+          (for i in 1 2 3; do
+            pip install playwright && playwright install firefox --with-deps && exit 0 || sleep 15
+          done; echo "WARNING: playwright unavailable, static-cookie only") || true
 
       - name: Run rescan chunk ${{ matrix.chunk }}
         run: python3 rescan.py ${{ matrix.chunk }} ${{ inputs.total_chunks }} manifest.csv

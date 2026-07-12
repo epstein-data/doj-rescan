@@ -10,14 +10,22 @@ Outputs: results_<chunk>.csv
 import csv, hashlib, json, os, sys, time, traceback, requests
 
 CANARIES_GOOD = [
-    ("EFTA00000001", 1),
-    ("EFTA00003200", 2),
-    ("EFTA00009700", 8),
+    ("EFTA00000001", 1, None),
+    ("EFTA00003200", 2, None),
+    # NOTE: was EFTA00009700, which is a mid-document page number, not a
+    # document filename — it always 404s. EFTA00009676 is DataSet 8's first doc.
+    ("EFTA00009676", 8, None),
+    # Court Records folder (post-DataSet-12 release) — catches folder-layout regressions
+    ("EFTA02731957", 12, "https://www.justice.gov/epstein/files/Court%20Records/v.%20Indyke%2C%20No.%20119-cv-10479%20%28S.D.N.Y.%202019%29/EFTA02731957.pdf"),
 ]
 CANARIES_BAD_EFTA = "EFTA99999999"
 
 COOKIE_FILE = "doj_cookies.json"
 DOJ_BASE = "https://www.justice.gov/epstein/files/DataSet%20{ds}/{efta}.pdf"
+
+# The age gate accepts a self-asserted cookie; Playwright is only a fallback
+# in case DOJ ever starts validating it server-side.
+STATIC_COOKIES = {"justiceGovAgeVerified": "true"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024  # 300 MB safety cap per file
@@ -91,9 +99,9 @@ def get_cookies():
         return None
 
 
-def fetch_pdf(efta, ds, cookies, session):
+def fetch_pdf(efta, ds, cookies, session, url=None):
     """GET a PDF, stream body through SHA-256, return metadata dict."""
-    url = DOJ_BASE.format(ds=ds, efta=efta)
+    url = url or DOJ_BASE.format(ds=ds, efta=efta)
     try:
         r = session.get(url, timeout=60, allow_redirects=True, stream=True)
         ct = r.headers.get("content-type", "")
@@ -141,8 +149,8 @@ def fetch_pdf(efta, ds, cookies, session):
 def validate_canaries(cookies, session):
     """Quick HEAD check on known-good and known-bad URLs."""
     good_count = 0
-    for efta, ds in CANARIES_GOOD:
-        url = DOJ_BASE.format(ds=ds, efta=efta)
+    for efta, ds, override in CANARIES_GOOD:
+        url = override or DOJ_BASE.format(ds=ds, efta=efta)
         try:
             r = session.head(url, timeout=30, allow_redirects=True)
             ct = r.headers.get("content-type", "")
@@ -163,8 +171,8 @@ def validate_canaries(cookies, session):
         bad_ok = False
     print(f"  Canary fake: {'OK' if bad_ok else 'FAIL'}", flush=True)
 
-    passed = good_count >= 2 and bad_ok
-    print(f"  Canary result: {'PASS' if passed else 'FAIL'} ({good_count}/3 good)", flush=True)
+    passed = good_count >= 3 and bad_ok
+    print(f"  Canary result: {'PASS' if passed else 'FAIL'} ({good_count}/{len(CANARIES_GOOD)} good)", flush=True)
     return passed
 
 
@@ -190,30 +198,31 @@ def main():
         print("Empty chunk, exiting")
         return
 
-    # Get cookies with retries
-    cookies = None
-    for attempt in range(3):
-        cookies = get_cookies()
-        if cookies:
-            break
-        print(f"Cookie attempt {attempt+1}/3 failed, waiting 5s...", flush=True)
-        time.sleep(5)
-
-    if not cookies:
-        print("FATAL: Could not get cookies after 3 attempts", flush=True)
-        sys.exit(1)
-
+    # Static cookie first — the age gate accepts it without a browser.
+    # Playwright is the fallback if canaries fail on the static cookie.
+    cookies = dict(STATIC_COOKIES)
     session = requests.Session()
     session.cookies.update(cookies)
     session.headers.update({"User-Agent": UA})
 
+    print("Trying static age-gate cookie...", flush=True)
     if not validate_canaries(cookies, session):
-        cookies = get_cookies()
+        print("Static cookie failed canaries, falling back to Playwright...", flush=True)
+        cookies = None
+        for attempt in range(3):
+            cookies = get_cookies()
+            if cookies:
+                break
+            print(f"Cookie attempt {attempt+1}/3 failed, waiting 5s...", flush=True)
+            time.sleep(5)
+
         if not cookies:
+            print("FATAL: Could not get cookies after 3 attempts", flush=True)
             sys.exit(1)
+
         session.cookies.update(cookies)
         if not validate_canaries(cookies, session):
-            print("FATAL: Canary check failed twice", flush=True)
+            print("FATAL: Canary check failed on both cookie methods", flush=True)
             sys.exit(1)
 
     # Scan with GET + stream + hash
@@ -229,7 +238,7 @@ def main():
         for i, row in enumerate(chunk):
             efta = row["efta"]
             ds = row["dataset"]
-            result = fetch_pdf(efta, ds, cookies, session)
+            result = fetch_pdf(efta, ds, cookies, session, url=row.get("url") or None)
 
             w.writerow({
                 "efta": efta,

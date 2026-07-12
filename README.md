@@ -5,12 +5,16 @@ Full-corpus audit of all 1,393,164 EFTA documents hosted on justice.gov. Each do
 ## What it does
 
 Each GitHub Actions job:
-1. Launches Playwright **Firefox** to pass the DOJ age verification gate
-2. Validates canary URLs (known-good must return PDF, known-fake must return 404)
+1. Passes the DOJ age gate with a static `justiceGovAgeVerified=true` cookie (Playwright **Firefox** is a fallback if canaries fail on the static cookie)
+2. Validates canary URLs (known-good in DataSet and Court Records folders must return PDF, known-fake must return 404)
 3. GETs each document in its chunk, streaming the response through `hashlib.sha256`
 4. Records: status code, content-length (header), actual bytes downloaded, SHA-256 hash, content-type, last-modified
-5. Auto-recovers if cookies expire mid-run (re-authenticates via Playwright)
+5. Auto-recovers if blocked mid-run (re-authenticates via Playwright)
 6. Uploads results CSV as a GitHub Actions artifact
+
+### URL resolution
+
+The manifest has an optional `url` column. When set, it is used verbatim; otherwise the URL is built as `DataSet {dataset}/{efta}.pdf`. This matters because the 12,223 documents above EFTA02731783 (the January 30, 2026 release) do **not** live in a DataSet folder — they are spread across 77 `Court Records/<case name>/` folders. The June 24, 2026 run reported all of them as 404 because it only tried the DataSet 12 URL; the manifest now carries their real URLs (recovered from the epstein-data.com corpus DB and verified against justice.gov).
 
 Each job gets a unique Azure IP address, staying well under Akamai's per-IP rate limit.
 
@@ -67,5 +71,5 @@ After merging, compare SHA-256 hashes and sizes against the local database to fi
 | `rescan.py` | Main scan script (chunk-based, GET+stream+SHA-256) |
 | `get_cookies.py` | Standalone cookie acquisition via Playwright Firefox |
 | `merge_results.py` | Merge chunk CSVs into single results file |
-| `manifest.csv` | 1,393,164 EFTAs with dataset numbers |
+| `manifest.csv` | 1,393,164 EFTAs with dataset numbers and explicit URLs for Court Records documents |
 | `.github/workflows/rescan.yml` | GitHub Actions workflow |
