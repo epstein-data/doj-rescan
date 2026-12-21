@@ -20,19 +20,28 @@ Each job gets a unique Azure IP address, staying well under Akamai's per-IP rate
 
 ## Running
 
-Go to **Actions** tab > **DOJ Rescan** > **Run workflow**.
+**It runs itself on the 3rd of every month** (06:17 UTC). One run covers the whole
+manifest in 250 chunks (~5,570 files each), 20 at a time, each on its own runner.
+Each chunk downloads the `hashes.csv.gz` of the latest release as its baseline, and
+any file whose SHA-256 differs from it is kept (the bytes are already being read to
+hash them, so DOJ sees no extra requests). When every chunk is done, the `publish`
+job releases `scan-YYYY-MM-DD` with:
 
-The manifest has 1,393,164 EFTAs split into 558 chunks (~2,497 per chunk). Run in batches of 20 (the max-parallel limit):
+| Asset | What |
+|-------|------|
+| `hashes.csv.gz` | every file's status and hash. A file this run could not reach keeps last month's row (`carried_from_baseline=1`), so the next month always has a full baseline. |
+| `changes.csv` | files replaced since the previous release, and files that became 404 |
+| `changed-NN.tar` | the replaced PDFs themselves, as DOJ serves them now |
 
-| Batch | start_chunk | end_chunk | total_chunks |
-|-------|-------------|-----------|--------------|
-| 1     | 0           | 20        | 558          |
-| 2     | 20          | 40        | 558          |
-| 3     | 40          | 60        | 558          |
-| ...   | ...         | ...       | 558          |
-| 28    | 540         | 558       | 558          |
+**If chunks failed** (age gate, blocking), `publish` refuses to release anything once
+more than 1,000 files have no answer, because a scan with holes must never become the
+baseline. Re-run them: `gh run rerun <run-id> --failed`. Publish runs again afterwards.
 
-Each batch takes ~20-30 minutes. Full corpus scan: ~28 batches over a few hours.
+A hash change is not by itself a redaction change. Compare the pages before calling it one.
+
+**By hand:** Actions > **DOJ Rescan** > **Run workflow**. The defaults (0 to 250 of 250)
+are a full run; set `publish` to `true` to release it. A run takes about 4 hours.
+GitHub allows at most 256 chunks per run.
 
 ## Collecting results
 
@@ -71,5 +80,6 @@ After merging, compare SHA-256 hashes and sizes against the local database to fi
 | `rescan.py` | Main scan script (chunk-based, GET+stream+SHA-256) |
 | `get_cookies.py` | Standalone cookie acquisition via Playwright Firefox |
 | `merge_results.py` | Merge chunk CSVs into single results file |
+| `publish_release.py` | Monthly: merge, compare with the last release, build the release assets |
 | `manifest.csv` | 1,393,164 EFTAs with dataset numbers and explicit URLs for Court Records documents |
 | `.github/workflows/rescan.yml` | GitHub Actions workflow |

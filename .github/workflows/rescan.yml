@@ -1,6 +1,13 @@
 name: DOJ Rescan
 
+# Monthly: the whole corpus in one run of 250 chunks, each on its own runner (and
+# its own address). Every file is downloaded and hashed; a file whose hash differs
+# from the last release is kept, and the publish job releases the hashes, the list
+# of changes and the changed PDFs. A run with failed chunks publishes nothing:
+# `gh run rerun <id> --failed` re-does those chunks and then publishes.
 on:
+  schedule:
+    - cron: '17 6 3 * *'        # 06:17 UTC on the 3rd of every month
   workflow_dispatch:
     inputs:
       start_chunk:
@@ -8,13 +15,20 @@ on:
         required: true
         default: '0'
       end_chunk:
-        description: 'Last chunk index (exclusive)'
+        description: 'Last chunk index (exclusive). Max 256 chunks per run.'
         required: true
-        default: '20'
+        default: '250'
       total_chunks:
         description: 'Total chunks the manifest is split into'
         required: true
-        default: '558'
+        default: '250'
+      publish:
+        description: 'Publish a release at the end (only for a full run)'
+        required: true
+        default: 'false'
+
+permissions:
+  contents: write
 
 jobs:
   prepare:
@@ -26,14 +40,14 @@ jobs:
         run: |
           python3 -c "
           import json
-          chunks = list(range(${{ inputs.start_chunk }}, ${{ inputs.end_chunk }}))
+          chunks = list(range(${{ inputs.start_chunk || '0' }}, ${{ inputs.end_chunk || '250' }}))
           print(f'matrix={json.dumps({\"chunk\": chunks})}')
           " >> "$GITHUB_OUTPUT"
 
   rescan:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -56,13 +70,52 @@ jobs:
             pip install playwright && playwright install firefox --with-deps && exit 0 || sleep 15
           done; echo "WARNING: playwright unavailable, static-cookie only") || true
 
+      - name: Fetch the baseline (latest release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern hashes.csv.gz --dir baseline \
+            || echo "WARNING: no hashes.csv.gz in the latest release; changed files will not be kept"
+
       - name: Run rescan chunk ${{ matrix.chunk }}
-        run: python3 rescan.py ${{ matrix.chunk }} ${{ inputs.total_chunks }} manifest.csv
+        run: python3 rescan.py ${{ matrix.chunk }} ${{ inputs.total_chunks || '250' }} manifest.csv baseline/hashes.csv.gz
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: results-${{ matrix.chunk }}
-          path: results_*.csv
+          path: |
+            results_*.csv
+            changed/
+          if-no-files-found: warn
           retention-days: 90
+
+  publish:
+    needs: rescan
+    if: ${{ always() && (github.event_name == 'schedule' || inputs.publish == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Merge, compare with the last release, build the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern hashes.csv.gz --dir baseline || true
+          python3 publish_release.py artifacts manifest.csv baseline/hashes.csv.gz out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="scan-$(date -u +%Y-%m-%d)"
+          files="out/hashes.csv.gz out/changes.csv"
+          for t in out/changed-*.tar; do [ -e "$t" ] && files="$files $t"; done
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --title "Full rescan $(date -u +%Y-%m-%d)" --notes-file out/SUMMARY.md $files
