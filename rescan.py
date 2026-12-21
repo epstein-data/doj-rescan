@@ -4,10 +4,15 @@
 Each chunk: Playwright Firefox for age-gate cookies, then GET each PDF,
 stream the body through hashlib.sha256, record status/size/hash/headers.
 
-Usage: python rescan.py <chunk_index> <total_chunks> <manifest_csv>
+Usage: python rescan.py <chunk_index> <total_chunks> <manifest_csv> [baseline_csv]
 Outputs: results_<chunk>.csv
+         changed/<EFTA>.pdf  -- only with a baseline: every file whose SHA-256
+                                differs from the baseline's, kept as downloaded.
+                                The bytes are already being read to hash them, so
+                                this costs DOJ no extra requests.
+Exit 2 if the chunk stopped early (blocked), so `gh run rerun --failed` redoes it.
 """
-import csv, hashlib, json, os, sys, time, traceback, requests
+import csv, gzip, hashlib, json, os, sys, tempfile, time, traceback, requests
 
 CANARIES_GOOD = [
     ("EFTA00000001", 1, None),
@@ -29,6 +34,20 @@ STATIC_COOKIES = {"justiceGovAgeVerified": "true"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024  # 300 MB safety cap per file
+CHANGED_DIR = "changed"
+
+
+def load_baseline(path, eftas):
+    """{efta: sha256} for this chunk's files, from a (gzipped) results CSV."""
+    if not path or not os.path.exists(path):
+        return {}
+    op = gzip.open if path.endswith(".gz") else open
+    out = {}
+    with op(path, "rt", newline="") as f:
+        for row in csv.DictReader(f):
+            if row["efta"] in eftas and row.get("status") == "200" and row.get("sha256"):
+                out[row["efta"]] = row["sha256"]
+    return out
 
 
 def get_cookies():
@@ -99,8 +118,11 @@ def get_cookies():
         return None
 
 
-def fetch_pdf(efta, ds, cookies, session, url=None):
-    """GET a PDF, stream body through SHA-256, return metadata dict."""
+def fetch_pdf(efta, ds, cookies, session, url=None, keep_if_not=None):
+    """GET a PDF, stream body through SHA-256, return metadata dict.
+
+    keep_if_not: the baseline SHA-256. If given and the new hash differs, the
+    file is kept as changed/<efta>.pdf and result["kept"] is True."""
     url = url or DOJ_BASE.format(ds=ds, efta=efta)
     try:
         r = session.get(url, timeout=60, allow_redirects=True, stream=True)
@@ -126,17 +148,30 @@ def fetch_pdf(efta, ds, cookies, session, url=None):
         # Stream and hash
         h = hashlib.sha256()
         actual_bytes = 0
-        for chunk in r.iter_content(chunk_size=65536):
-            actual_bytes += len(chunk)
-            h.update(chunk)
-            if actual_bytes > MAX_DOWNLOAD_BYTES:
-                r.close()
-                return {"status": "too_large", "content_length": cl_header, "content_type": ct,
-                        "last_modified": lm, "sha256": "", "actual_bytes": actual_bytes}
-        r.close()
+        tmp = tempfile.NamedTemporaryFile(dir=CHANGED_DIR, delete=False) if keep_if_not else None
+        try:
+            for chunk in r.iter_content(chunk_size=65536):
+                actual_bytes += len(chunk)
+                h.update(chunk)
+                if tmp: tmp.write(chunk)
+                if actual_bytes > MAX_DOWNLOAD_BYTES:
+                    r.close()
+                    return {"status": "too_large", "content_length": cl_header, "content_type": ct,
+                            "last_modified": lm, "sha256": "", "actual_bytes": actual_bytes}
+            r.close()
+            sha = h.hexdigest()
+            kept = False
+            if tmp:
+                tmp.close()
+                if sha != keep_if_not:
+                    os.replace(tmp.name, os.path.join(CHANGED_DIR, efta + ".pdf"))
+                    kept = True
+        finally:
+            if tmp and not tmp.closed: tmp.close()
+            if tmp and os.path.exists(tmp.name): os.remove(tmp.name)
 
         return {"status": 200, "content_length": cl_header, "content_type": ct,
-                "last_modified": lm, "sha256": h.hexdigest(), "actual_bytes": actual_bytes}
+                "last_modified": lm, "sha256": sha, "actual_bytes": actual_bytes, "kept": kept}
 
     except requests.exceptions.Timeout:
         return {"status": "error:timeout", "content_length": "", "content_type": "",
@@ -191,12 +226,20 @@ def main():
     chunk_index = int(sys.argv[1])
     total_chunks = int(sys.argv[2])
     manifest_path = sys.argv[3]
+    baseline_path = sys.argv[4] if len(sys.argv) > 4 else None
     results_file = f"results_{chunk_index:04d}.csv"
 
     chunk = load_chunk(manifest_path, chunk_index, total_chunks)
     if not chunk:
         print("Empty chunk, exiting")
         return
+
+    baseline = load_baseline(baseline_path, {r["efta"] for r in chunk})
+    if baseline_path:
+        os.makedirs(CHANGED_DIR, exist_ok=True)
+        print(f"Baseline: {len(baseline):,} of {len(chunk):,} files have a hash to compare against", flush=True)
+    kept = 0
+    stopped_early = False
 
     # Static cookie first — the age gate accepts it without a browser.
     # Playwright is the fallback if canaries fail on the static cookie.
@@ -238,7 +281,9 @@ def main():
         for i, row in enumerate(chunk):
             efta = row["efta"]
             ds = row["dataset"]
-            result = fetch_pdf(efta, ds, cookies, session, url=row.get("url") or None)
+            result = fetch_pdf(efta, ds, cookies, session, url=row.get("url") or None,
+                               keep_if_not=baseline.get(efta))
+            kept += bool(result.get("kept"))
 
             w.writerow({
                 "efta": efta,
@@ -266,6 +311,7 @@ def main():
                             blocked_streak = 0
                             continue
                     print(f"  Cannot recover, stopping at {i}/{len(chunk)}", flush=True)
+                    stopped_early = True
                     break
             else:
                 blocked_streak = 0
@@ -280,6 +326,10 @@ def main():
     print(f"\nDone: {sum(status_counts.values())} scanned", flush=True)
     for k, v in sorted(status_counts.items(), key=lambda x: -x[1]):
         print(f"  {k}: {v:,}", flush=True)
+    if baseline_path:
+        print(f"  changed since baseline (kept in {CHANGED_DIR}/): {kept:,}", flush=True)
+    if stopped_early:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
